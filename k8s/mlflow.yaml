@@ -1,4 +1,4 @@
-# MLflow server the API loads its Production model from. It keeps its database and
+# MLflow server the API loads its champion model from. It keeps its database and
 # artifacts on one volume, so it runs a single replica.
 apiVersion: v1
 kind: PersistentVolumeClaim

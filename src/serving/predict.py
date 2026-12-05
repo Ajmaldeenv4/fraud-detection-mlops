@@ -13,6 +13,7 @@ from mlflow.entities.model_registry import ModelVersion
 from mlflow.tracking import MlflowClient
 
 from src.features.engineer import engineer_features, load_feature_config
+from src.registry.promote import get_version_by_alias
 from src.tracking import artifact_root, configure_tracking, is_remote_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -69,24 +70,22 @@ class FraudPredictor:
         self.amount_history = deque(maxlen=window - 1)
 
     def load_model(self):
-        """Load the Production model from MLflow Model Registry."""
+        """Load the version the configured alias (the champion) points to."""
         configure_tracking()
         model_name = self.config["model_name"]
-        model_stage = self.config["model_stage"]
+        model_alias = self.config["model_alias"]
 
         client = MlflowClient()
 
         try:
-            versions = client.search_model_versions(f"name='{model_name}'")
-
-            # Never fall back to another stage: those versions failed the promotion check.
-            candidates = [v for v in versions if v.current_stage == model_stage]
-            if not candidates:
-                raise RuntimeError(f"No {model_stage} version in the registry")
-            target = max(candidates, key=lambda v: int(v.version))
+            # Never fall back to another version: only the champion cleared the
+            # promotion gate, so a missing alias means there is nothing to serve.
+            target = get_version_by_alias(client, model_name, model_alias)
+            if target is None:
+                raise RuntimeError(f"No version has the '{model_alias}' alias")
 
             self.model = _load_native_model(_resolve_model_uri(target))
-            self.model_version = f"{target.current_stage} (v{target.version})"
+            self.model_version = f"{model_alias} (v{target.version})"
         except Exception as e:
             raise RuntimeError(f"Failed to load model '{model_name}': {e}") from e
 
