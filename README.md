@@ -62,8 +62,8 @@ The commands above also have `make` shortcuts if you have make installed; see th
 | Endpoint | Purpose |
 |---|---|
 | `POST /predict` | Score one transaction. Returns `fraud_probability`, a `block` or `allow` `decision`, and `latency_ms` |
-| `GET /health` | Liveness: always 200 while the process is up |
-| `GET /ready` | Readiness: 503 until a model is loaded |
+| `GET /health` | Liveness: always 200 while the process is up. Once a model is loaded, also reports its `decision_threshold` and `threshold_source` |
+| `GET /ready` | Readiness: 503 until a model is loaded, then the same details as `/health` |
 | `POST /reload` | Load the current Production model without restarting |
 | `GET /metrics` | Prometheus metrics |
 
@@ -72,6 +72,12 @@ The API doesn't notice a newly promoted model by itself, so call `/reload` after
 ## How the pipeline behaves
 
 **Promotion.** The best model on validation PR-AUC replaces Production only if it improves by at least 0.02 (`configs/model_config.yaml`). Otherwise it's moved to Staging, and the API never serves a model that isn't in Production.
+
+**Decision threshold.** The API blocks a transaction when its fraud probability is at least the model's decision threshold. Training chooses that threshold for each model: on the validation set, it tries every cut-off between the predicted probabilities and keeps the one with the lowest expected cost, where a missed fraud costs `cost_false_negative` and blocking a legitimate transaction costs `cost_false_positive` (`decision` in `configs/model_config.yaml`). The defaults are assumptions: 122, the mean fraud `Amount` in the dataset, and 5 for a false block. Replace them with your own figures.
+
+The threshold is logged to the model's MLflow run as the `decision_threshold` metric, together with `val_expected_cost` (cost per transaction), `val_precision`, `val_recall`, and `val_expected_cost_at_0_5` for comparison. The test set is never used to choose it, and the `test_*` metrics are measured at it. The API reads the threshold from the Production model's run on startup and on `/reload`. A model trained before this change has none, so the API falls back to `decision_threshold` in `configs/serving_config.yaml` and `/health` reports `threshold_source: config`.
+
+The threshold matters most for the logistic regression baseline: `class_weight="balanced"` inflates its probabilities, so its threshold comes out near 0.99 and 0.5 would block about 30 times more legitimate transactions. XGBoost trained on SMOTE data gives probabilities close to 0 or 1, so its threshold lands near 0.5 and changes few decisions.
 
 **Drift.** Each column is compared with the training data using Jensen-Shannon distance, which measures how big a difference is. Data counts as drifted when more than 15% of columns exceed 0.15 (`configs/monitoring_config.yaml`). `Time` is left out because it's a running clock, so live values always differ from training.
 

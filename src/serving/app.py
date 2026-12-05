@@ -34,13 +34,24 @@ app = FastAPI(
 Instrumentator().instrument(app).expose(app)
 
 
+def _model_details(predictor: FraudPredictor) -> dict:
+    """The loaded model and the threshold it blocks at; empty when no model is loaded."""
+    if predictor.model is None:
+        return {}
+    return {
+        "model_version": predictor.model_version,
+        "decision_threshold": predictor.threshold,
+        "threshold_source": predictor.threshold_source,
+    }
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health():
     """Health check endpoint."""
     predictor = app.state.predictor
     return HealthResponse(
         status="healthy" if predictor.model is not None else "no_model",
-        model_version=predictor.model_version,
+        **_model_details(predictor),
     )
 
 
@@ -50,7 +61,7 @@ async def ready():
     predictor = app.state.predictor
     if predictor.model is None:
         raise HTTPException(status_code=503, detail="Model not loaded.")
-    return HealthResponse(status="ready", model_version=predictor.model_version)
+    return HealthResponse(status="ready", **_model_details(predictor))
 
 
 @app.post("/predict", response_model=PredictionResponse)

@@ -27,13 +27,15 @@ class RecordingModel:
         return np.array([[0.75, 0.25]])
 
 
-def promote_small_model() -> str:
+def promote_small_model(pr_auc: float = 0.9, decision_threshold: float | None = None) -> str:
     """Log and promote a model whose probabilities are strictly between 0 and 1."""
     X = pd.DataFrame({"x": [0.0, 1.0, 2.0, 3.0]})
     with mlflow.start_run() as run:
         model = LogisticRegression().fit(X, [0, 0, 1, 1])
         mlflow.sklearn.log_model(model, name="model")
-        mlflow.log_metric("val_pr_auc", 0.9)
+        mlflow.log_metric("val_pr_auc", pr_auc)
+        if decision_threshold is not None:
+            mlflow.log_metric("decision_threshold", decision_threshold)
     promote_if_better(run.info.run_id)
     return run.info.run_id
 
@@ -114,3 +116,38 @@ class TestLoadModel:
             source = "models:/m-abc"
 
         assert predict_module._resolve_model_uri(Version()) == "models:/fraud-detector/7"
+
+
+class TestDecisionThreshold:
+    def test_falls_back_to_config_when_run_has_no_threshold(self, mlflow_store):
+        """Models trained before per-model thresholds, such as Production v1."""
+        promote_small_model()
+
+        predictor = FraudPredictor()
+        predictor.load_model()
+
+        assert predictor.threshold == predict_module.load_serving_config()["decision_threshold"]
+        assert predictor.threshold_source == "config"
+
+    def test_serves_threshold_logged_to_the_models_run(self, mlflow_store):
+        promote_small_model(decision_threshold=0.12)
+
+        predictor = FraudPredictor()
+        predictor.load_model()
+        assert predictor.threshold == pytest.approx(0.12)
+        assert predictor.threshold_source == "model"
+
+        # A probability of 0.25 is allowed at the config's 0.5 but blocked at 0.12.
+        predictor.model = RecordingModel()
+        assert predictor.predict({"Time": 0.0, "Amount": 10.0})["decision"] == "block"
+
+    def test_reload_drops_the_previous_models_threshold(self, mlflow_store):
+        promote_small_model(pr_auc=0.9, decision_threshold=0.12)
+        predictor = FraudPredictor()
+        predictor.load_model()
+
+        promote_small_model(pr_auc=0.95)
+        predictor.load_model()
+
+        assert predictor.model_version == "Production (v2)"
+        assert predictor.threshold_source == "config"
