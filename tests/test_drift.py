@@ -69,6 +69,27 @@ class TestCheckDrift:
         assert result["is_drifted"] is True
         assert result["n_drifted_columns"] >= 8
 
+    def test_recent_shift_is_not_hidden_by_old_traffic(self, drift_files):
+        """The log keeps every prediction, so only the latest window may be compared."""
+        old = make_transactions(15_000, seed=1)
+        recent = make_transactions(5_000, seed=2)
+        for i in range(1, 11):
+            recent[f"V{i}"] += 0.5
+
+        result = drift.check_drift(**drift_files(pd.concat([old, recent])))
+
+        assert result["is_drifted"] is True
+
+    def test_old_shift_ages_out_of_the_window(self, drift_files):
+        old = make_transactions(15_000, seed=1)
+        for i in range(1, 11):
+            old[f"V{i}"] += 0.5
+        recent = make_transactions(5_000, seed=2)
+
+        result = drift.check_drift(**drift_files(pd.concat([old, recent])))
+
+        assert result["is_drifted"] is False
+
     def test_time_is_not_a_drift_signal(self, drift_files):
         """Time is a stream clock, so production values always differ from training."""
         current = make_transactions(1000, seed=1)

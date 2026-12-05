@@ -13,12 +13,12 @@ test:
 	uv run pytest tests/ -v --cov=src --cov-report=term
 
 lint:
-	uv run ruff check src/ tests/ send_predictions.py
-	uv run ruff format --check src/ tests/ send_predictions.py
+	uv run ruff check src/ tests/ scripts/ send_predictions.py
+	uv run ruff format --check src/ tests/ scripts/ send_predictions.py
 
 format:
-	uv run ruff format src/ tests/ send_predictions.py
-	uv run ruff check --fix src/ tests/ send_predictions.py
+	uv run ruff format src/ tests/ scripts/ send_predictions.py
+	uv run ruff check --fix src/ tests/ scripts/ send_predictions.py
 
 docker-up:
 	docker compose -f docker/docker-compose.yml up --build
