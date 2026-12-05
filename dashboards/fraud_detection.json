@@ -102,6 +102,60 @@
           "legendFormat": "Total"
         }
       ]
+    },
+    {
+      "title": "Live Model Performance (labelled predictions)",
+      "description": "Precision, recall and PR-AUC of the served model over its latest labelled predictions. A retrain is triggered when recall falls below 0.7 with at least 50 fraud labels.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 1,
+          "custom": { "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 0.7 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "fraud_model_recall",
+          "legendFormat": "Recall"
+        },
+        {
+          "expr": "fraud_model_precision",
+          "legendFormat": "Precision"
+        },
+        {
+          "expr": "fraud_model_pr_auc",
+          "legendFormat": "PR-AUC"
+        }
+      ]
+    },
+    {
+      "title": "Labels Received",
+      "description": "Labelled predictions and fraud labels the performance panel covers, and labels sent to /feedback in the last hour.",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "expr": "fraud_model_labelled_predictions",
+          "legendFormat": "Labelled predictions"
+        },
+        {
+          "expr": "fraud_model_labelled_frauds",
+          "legendFormat": "Fraud labels"
+        },
+        {
+          "expr": "sum(increase(fraud_feedback_total[1h]))",
+          "legendFormat": "Labels last hour"
+        }
+      ]
     }
   ],
   "schemaVersion": 39,

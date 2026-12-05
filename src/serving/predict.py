@@ -1,6 +1,7 @@
 """Prediction module — load model and run inference."""
 
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -12,7 +13,9 @@ import yaml
 from mlflow.entities.model_registry import ModelVersion
 from mlflow.tracking import MlflowClient
 
+from src.data import feedback
 from src.features.engineer import engineer_features, load_feature_config
+from src.registry.promote import get_version_by_alias
 from src.tracking import artifact_root, configure_tracking, is_remote_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -63,32 +66,47 @@ class FraudPredictor:
         self.model = None
         self.model_version = None
         self.config = load_serving_config()
+        # Replaced by the loaded model's own threshold when its run recorded one.
         self.threshold = self.config["decision_threshold"]
+        self.threshold_source = "config"
         # The rolling window covers the current row plus the previous window-1 amounts.
         window = load_feature_config()["rolling_windows"]["amount_window"]
         self.amount_history = deque(maxlen=window - 1)
 
     def load_model(self):
-        """Load the Production model from MLflow Model Registry."""
+        """Load the version the configured alias (the champion) points to, and its threshold.
+
+        The threshold comes from the decision_threshold metric of the model's training
+        run, falling back to decision_threshold in serving_config.yaml.
+        """
         configure_tracking()
         model_name = self.config["model_name"]
-        model_stage = self.config["model_stage"]
+        model_alias = self.config["model_alias"]
 
         client = MlflowClient()
 
         try:
-            versions = client.search_model_versions(f"name='{model_name}'")
+            # Never fall back to another version: only the champion cleared the
+            # promotion gate, so a missing alias means there is nothing to serve.
+            target = get_version_by_alias(client, model_name, model_alias)
+            if target is None:
+                raise RuntimeError(f"No version has the '{model_alias}' alias")
 
-            # Never fall back to another stage: those versions failed the promotion check.
-            candidates = [v for v in versions if v.current_stage == model_stage]
-            if not candidates:
-                raise RuntimeError(f"No {model_stage} version in the registry")
-            target = max(candidates, key=lambda v: int(v.version))
-
-            self.model = _load_native_model(_resolve_model_uri(target))
-            self.model_version = f"{target.current_stage} (v{target.version})"
+            model = _load_native_model(_resolve_model_uri(target))
+            threshold = client.get_run(target.run_id).data.metrics.get("decision_threshold")
         except Exception as e:
             raise RuntimeError(f"Failed to load model '{model_name}': {e}") from e
+
+        # Swap everything at once so a failed load leaves the previous model serving.
+        self.model = model
+        self.model_version = f"{model_alias} (v{target.version})"
+        if threshold is None:
+            # Models trained before thresholds were chosen per model
+            self.threshold = self.config["decision_threshold"]
+            self.threshold_source = "config"
+        else:
+            self.threshold = threshold
+            self.threshold_source = "model"
 
     def predict(self, features: dict) -> dict:
         """Run inference on a single transaction.
@@ -97,7 +115,7 @@ class FraudPredictor:
             features: Dict of feature name -> value (raw transaction fields).
 
         Returns:
-            Dict with fraud_probability, decision, and latency_ms.
+            Dict with prediction_id, fraud_probability, decision, and latency_ms.
         """
         start = time.perf_counter()
 
@@ -119,20 +137,22 @@ class FraudPredictor:
         latency_ms = (time.perf_counter() - start) * 1000
 
         return {
+            "prediction_id": str(uuid.uuid4()),
             "fraud_probability": round(prob, 6),
             "decision": decision,
             "latency_ms": round(latency_ms, 2),
         }
 
     def log_prediction(self, features: dict, result: dict):
-        """Append prediction to local CSV for drift monitoring."""
-        log_path = PROJECT_ROOT / self.config["predictions_log"]
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        """Append the prediction to the log used for drift checks and label matching.
 
-        row = {**features, **result, "timestamp": pd.Timestamp.now().isoformat()}
-        df = pd.DataFrame([row])
-
-        if log_path.exists():
-            df.to_csv(log_path, mode="a", header=False, index=False)
-        else:
-            df.to_csv(log_path, index=False)
+        The model version is recorded so live accuracy is measured only on predictions
+        from the model being served.
+        """
+        row = {
+            **features,
+            **result,
+            "timestamp": pd.Timestamp.now().isoformat(),
+            "model_version": self.model_version,
+        }
+        feedback.append_prediction(row)

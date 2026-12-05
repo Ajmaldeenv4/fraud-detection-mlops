@@ -91,7 +91,7 @@ def check_drift(
         return {"is_drifted": False, "error": "Current prediction data not found"}
 
     reference = pd.read_csv(ref_path)
-    current = pd.read_csv(cur_path)
+    current = pd.read_csv(cur_path).tail(config["drift"]["window_size"])
 
     min_samples = config["drift"]["min_samples"]
     if len(current) < min_samples:

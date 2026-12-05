@@ -1,4 +1,4 @@
-"""Monitoring pipeline — Prefect flow for periodic drift checks and retraining."""
+"""Monitoring pipeline — Prefect flow for periodic drift and performance checks and retraining."""
 
 import argparse
 from datetime import timedelta
@@ -6,6 +6,7 @@ from datetime import timedelta
 from prefect import flow, task
 
 from src.monitoring.drift import check_drift, load_monitoring_config
+from src.monitoring.performance import check_performance
 from src.monitoring.retrain_trigger import trigger_retrain_if_needed
 
 
@@ -22,24 +23,41 @@ def check_drift_task() -> dict:
     return result
 
 
+@task(name="check-model-performance")
+def check_performance_task() -> dict:
+    """Score the served model on predictions labelled through /feedback."""
+    result = check_performance()
+    if result.get("is_degraded"):
+        print(
+            f"PERFORMANCE DEGRADED: recall {result['recall']:.2f} over "
+            f"{result['n_labels']} labelled predictions"
+        )
+    elif result.get("message"):
+        print(f"Performance not judged: {result['message']}")
+    else:
+        print(f"Performance OK: recall {result.get('recall')}")
+    return result
+
+
 @task(name="retrain-if-needed")
 def retrain_task() -> dict:
-    """Trigger retraining if drift exceeds threshold."""
+    """Trigger retraining if drift or degraded performance warrants it."""
     return trigger_retrain_if_needed()
 
 
 @flow(name="fraud-detection-monitoring", log_prints=True)
 def monitoring_flow():
-    """Monitoring pipeline: check drift -> retrain if needed."""
+    """Monitoring pipeline: check drift and live performance -> retrain if either fails."""
     drift_result = check_drift_task()
+    performance_result = check_performance_task()
 
-    if drift_result.get("is_drifted"):
+    if drift_result.get("is_drifted") or performance_result.get("is_degraded"):
         retrain_result = retrain_task()
         print(f"Retrain result: {retrain_result}")
     else:
         print("No action needed.")
 
-    return drift_result
+    return {"drift": drift_result, "performance": performance_result}
 
 
 def serve_monitoring() -> None:

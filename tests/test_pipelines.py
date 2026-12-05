@@ -9,7 +9,7 @@ from prefect.testing.utilities import prefect_test_harness
 
 from src.data import ingest
 from src.pipelines import monitoring_pipeline, training_pipeline
-from src.registry.promote import get_production_model_version
+from src.registry.promote import get_champion_model_version
 from src.serving.predict import FraudPredictor
 
 
@@ -43,10 +43,10 @@ def test_training_flow_produces_a_servable_model(raw_csv, tmp_path, mlflow_store
 
     training_pipeline.training_flow()
 
-    production = get_production_model_version()
-    assert production is not None
-    assert production["metrics"]["val_pr_auc"] > 0.5
-    assert "test_pr_auc" in production["metrics"]
+    champion = get_champion_model_version()
+    assert champion is not None
+    assert champion["metrics"]["val_pr_auc"] > 0.5
+    assert "test_pr_auc" in champion["metrics"]
     assert reference.exists()
 
     predictor = FraudPredictor()
@@ -58,11 +58,16 @@ def test_training_flow_produces_a_servable_model(raw_csv, tmp_path, mlflow_store
     assert result["decision"] in {"block", "allow"}
 
 
-def test_monitoring_flow_retrains_only_on_drift(monkeypatch):
+def test_monitoring_flow_retrains_only_on_drift_or_degradation(monkeypatch):
     retrain = MagicMock(return_value={"retrained": True, "reason": "drift"})
     monkeypatch.setattr(monitoring_pipeline, "trigger_retrain_if_needed", retrain)
 
     monkeypatch.setattr(monitoring_pipeline, "check_drift", lambda: {"is_drifted": False})
+    monkeypatch.setattr(
+        monitoring_pipeline,
+        "check_performance",
+        lambda: {"is_degraded": False, "message": "Only 3 fraud labels, need 50"},
+    )
     monitoring_pipeline.monitoring_flow()
     retrain.assert_not_called()
 
@@ -73,6 +78,15 @@ def test_monitoring_flow_retrains_only_on_drift(monkeypatch):
     )
     monitoring_pipeline.monitoring_flow()
     retrain.assert_called_once()
+
+    monkeypatch.setattr(monitoring_pipeline, "check_drift", lambda: {"is_drifted": False})
+    monkeypatch.setattr(
+        monitoring_pipeline,
+        "check_performance",
+        lambda: {"is_degraded": True, "recall": 0.4, "n_labels": 900, "n_fraud": 60},
+    )
+    monitoring_pipeline.monitoring_flow()
+    assert retrain.call_count == 2
 
 
 def test_schedule_uses_configured_interval(monkeypatch):

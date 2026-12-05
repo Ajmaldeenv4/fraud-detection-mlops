@@ -1,6 +1,7 @@
 """Tests for model loading and inference with a real MLflow registry."""
 
 import shutil
+import uuid
 
 import mlflow
 import mlflow.sklearn
@@ -27,15 +28,16 @@ class RecordingModel:
         return np.array([[0.75, 0.25]])
 
 
-def promote_small_model() -> str:
-    """Log and promote a model whose probabilities are strictly between 0 and 1."""
+def promote_small_model(pr_auc: float = 0.9, decision_threshold: float | None = None) -> bool:
+    """Log a model whose probabilities are strictly between 0 and 1 and try to promote it."""
     X = pd.DataFrame({"x": [0.0, 1.0, 2.0, 3.0]})
     with mlflow.start_run() as run:
         model = LogisticRegression().fit(X, [0, 0, 1, 1])
         mlflow.sklearn.log_model(model, name="model")
-        mlflow.log_metric("val_pr_auc", 0.9)
-    promote_if_better(run.info.run_id)
-    return run.info.run_id
+        mlflow.log_metric("val_pr_auc", pr_auc)
+        if decision_threshold is not None:
+            mlflow.log_metric("decision_threshold", decision_threshold)
+    return promote_if_better(run.info.run_id)
 
 
 class TestInference:
@@ -62,15 +64,37 @@ class TestInference:
         assert result["decision"] == "block"
         assert result["fraud_probability"] == pytest.approx(0.25)
 
+    def test_each_prediction_gets_its_own_id(self):
+        predictor = FraudPredictor()
+        predictor.model = RecordingModel()
+
+        ids = [predictor.predict({"Time": 0.0, "Amount": 10.0})["prediction_id"] for _ in range(3)]
+
+        assert len(set(ids)) == 3
+        assert all(uuid.UUID(i).version == 4 for i in ids)
+
+    def test_log_records_prediction_id_and_model_version(self, feedback_paths):
+        predictor = FraudPredictor()
+        predictor.model = RecordingModel()
+        predictor.model_version = "Production (v3)"
+        features = {"Time": 0.0, "Amount": 10.0}
+
+        result = predictor.predict(features)
+        predictor.log_prediction(features, result)
+
+        log = pd.read_csv(feedback_paths[0])
+        assert log["prediction_id"].tolist() == [result["prediction_id"]]
+        assert log["model_version"].tolist() == ["Production (v3)"]
+
 
 class TestLoadModel:
-    def test_loads_production_model_with_probabilities(self, mlflow_store):
+    def test_loads_champion_with_probabilities(self, mlflow_store):
         promote_small_model()
 
         predictor = FraudPredictor()
         predictor.load_model()
 
-        assert predictor.model_version == "Production (v1)"
+        assert predictor.model_version == "champion (v1)"
         probability = predictor.model.predict_proba(pd.DataFrame({"x": [1.5]}))[0, 1]
         assert 0.0 < probability < 1.0
 
@@ -88,21 +112,29 @@ class TestLoadModel:
 
         assert predictor.model is not None
 
-    def test_refuses_model_that_failed_promotion(self, mlflow_store):
-        """A Staging model lost its promotion check and must never serve traffic."""
-        run_id = promote_small_model()
-        client = MlflowClient()
-        client.transition_model_version_stage("fraud-detector", "1", "Staging")
-        assert run_id
+    def test_serves_champion_not_newer_challenger(self, mlflow_store):
+        promote_small_model(0.9)
+        assert promote_small_model(0.5) is False
 
         predictor = FraudPredictor()
-        with pytest.raises(RuntimeError, match="No Production version"):
+        predictor.load_model()
+
+        assert predictor.model_version == "champion (v1)"
+
+    def test_refuses_model_that_failed_promotion(self, mlflow_store):
+        """A challenger lost its promotion check and must never serve traffic."""
+        promote_small_model(0.9)
+        promote_small_model(0.5)
+        MlflowClient().delete_registered_model_alias("fraud-detector", "champion")
+
+        predictor = FraudPredictor()
+        with pytest.raises(RuntimeError, match="No version has the 'champion' alias"):
             predictor.load_model()
 
         assert predictor.model is None
 
     def test_reports_empty_registry(self, mlflow_store):
-        with pytest.raises(RuntimeError, match="No Production version"):
+        with pytest.raises(RuntimeError, match="No version has the 'champion' alias"):
             FraudPredictor().load_model()
 
     def test_remote_store_loads_through_the_registry(self, monkeypatch):
@@ -114,3 +146,38 @@ class TestLoadModel:
             source = "models:/m-abc"
 
         assert predict_module._resolve_model_uri(Version()) == "models:/fraud-detector/7"
+
+
+class TestDecisionThreshold:
+    def test_falls_back_to_config_when_run_has_no_threshold(self, mlflow_store):
+        """Models trained before per-model thresholds, such as Production v1."""
+        promote_small_model()
+
+        predictor = FraudPredictor()
+        predictor.load_model()
+
+        assert predictor.threshold == predict_module.load_serving_config()["decision_threshold"]
+        assert predictor.threshold_source == "config"
+
+    def test_serves_threshold_logged_to_the_models_run(self, mlflow_store):
+        promote_small_model(decision_threshold=0.12)
+
+        predictor = FraudPredictor()
+        predictor.load_model()
+        assert predictor.threshold == pytest.approx(0.12)
+        assert predictor.threshold_source == "model"
+
+        # A probability of 0.25 is allowed at the config's 0.5 but blocked at 0.12.
+        predictor.model = RecordingModel()
+        assert predictor.predict({"Time": 0.0, "Amount": 10.0})["decision"] == "block"
+
+    def test_reload_drops_the_previous_models_threshold(self, mlflow_store):
+        promote_small_model(pr_auc=0.9, decision_threshold=0.12)
+        predictor = FraudPredictor()
+        predictor.load_model()
+
+        promote_small_model(pr_auc=0.95)
+        predictor.load_model()
+
+        assert predictor.model_version == "champion (v2)"
+        assert predictor.threshold_source == "config"
