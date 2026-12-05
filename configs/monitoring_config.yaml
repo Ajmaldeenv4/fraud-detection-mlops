@@ -14,6 +14,10 @@ drift:
   # transactions are too dominated by the time of day to compare fairly.
   min_samples: 1000
 
+  # Compare only the most recent predictions. The log keeps growing, so without this
+  # old traffic would outweigh a recent change and each check would get slower.
+  window_size: 5000
+
 retrain:
   auto_retrain: true
   cooldown_hours: 24  # Don't retrain more frequently than this

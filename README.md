@@ -73,7 +73,7 @@ The API doesn't notice a newly promoted model by itself, so call `/reload` after
 
 **Promotion.** The best model on validation PR-AUC replaces Production only if it improves by at least 0.02 (`configs/model_config.yaml`). Otherwise it's moved to Staging, and the API never serves a model that isn't in Production.
 
-**Drift.** Each column is compared with the training data using Jensen-Shannon distance, which measures how big a difference is. Data counts as drifted when more than 15% of columns exceed 0.15 (`configs/monitoring_config.yaml`). `Time` is left out because it's a running clock, so live values always differ from training.
+**Drift.** Each column is compared with the training data using Jensen-Shannon distance, which measures how big a difference is. Data counts as drifted when more than 15% of columns exceed 0.15 (`configs/monitoring_config.yaml`). `Time` is left out because it's a running clock, so live values always differ from training. Only the latest 5,000 predictions are compared (`window_size`), so a recent change isn't averaged away by older traffic, and drift stops being reported once shifted traffic has aged out.
 
 Those settings come from testing stretches of the real transactions. Spending patterns change through the day, so tests of statistical significance flag nearly every window, while these settings flagged no normal stretch of 1,000 rows or more and caught a half standard deviation shift in a third of the columns. The dataset covers only two days, so treat them as a starting point. Smaller shifts look like normal daily variation and won't be detected.
 
@@ -97,7 +97,15 @@ Retraining reads the same `data/raw/creditcard.csv`, because live predictions ha
 | `data/predictions/recent.csv` | Log of every served prediction |
 | `reports/drift_report.html` | Latest Evidently report |
 
-All of these are gitignored, so **they exist only on the machine that created them.** The `.dvc/` folder is configured, but no dataset was ever tracked with it and `dvc` isn't a project dependency, so it can't restore anything. Keep a copy of `mlruns/` somewhere safe if you need to preserve trained models.
+All of these are gitignored, so **they exist only on the machine that created them.** The `.dvc/` folder is configured, but no dataset was ever tracked with it and `dvc` isn't a project dependency, so it can't restore anything.
+
+To keep trained models, copy `mlruns/` and `reference.csv` to another drive after each training run:
+
+```bash
+uv run python scripts/backup.py /path/on/another/drive
+```
+
+Each run makes a new timestamped folder there. To restore, copy its contents back into the project. The raw dataset isn't included because it can be downloaded again.
 
 To browse runs:
 
@@ -149,7 +157,7 @@ uv run pytest tests/ -v --cov=src
 ```
 
 ```bash
-uv run ruff check src/ tests/ send_predictions.py
+uv run ruff check src/ tests/ scripts/ send_predictions.py
 ```
 
 Dependency versions are locked in `uv.lock`, and CI and the Docker image both install from it. After changing `pyproject.toml`, run `uv lock` and commit the result.
