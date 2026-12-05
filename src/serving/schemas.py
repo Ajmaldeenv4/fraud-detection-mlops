@@ -79,6 +79,12 @@ class HealthResponse(BaseModel):
 
     status: str = "healthy"
     model_version: str | None = None
+    decision_threshold: float | None = Field(
+        None, description="Fraud probability at or above which transactions are blocked"
+    )
+    threshold_source: str | None = Field(
+        None, description="'model' if chosen for the loaded model, 'config' for the fallback"
+    )
 
     # Allow the model_version field name, which Pydantic reserves by default
     model_config = {"protected_namespaces": ()}

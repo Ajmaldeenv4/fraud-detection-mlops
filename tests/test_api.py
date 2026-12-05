@@ -14,6 +14,8 @@ def mock_predictor():
     predictor = MagicMock()
     predictor.model = MagicMock()
     predictor.model_version = "test-v1"
+    predictor.threshold = 0.17
+    predictor.threshold_source = "model"
     predictor.predict.return_value = {
         "prediction_id": "3f2b9c1e-8a4d-4f6b-9c2e-1d5a7b8e9f00",
         "fraud_probability": 0.85,
@@ -40,6 +42,11 @@ class TestHealthEndpoint:
         data = response.json()
         assert data["status"] == "healthy"
         assert data["model_version"] == "test-v1"
+
+    def test_health_reports_threshold_in_use(self, client):
+        data = client.get("/health").json()
+        assert data["decision_threshold"] == 0.17
+        assert data["threshold_source"] == "model"
 
 
 class TestPredictEndpoint:
@@ -99,6 +106,9 @@ class TestPredictEndpoint:
 
 
 class TestReadyEndpoint:
+    def test_ready_reports_threshold_in_use(self, client):
+        assert client.get("/ready").json()["decision_threshold"] == 0.17
+
     def test_ready_with_model(self, client):
         response = client.get("/ready")
         assert response.status_code == 200

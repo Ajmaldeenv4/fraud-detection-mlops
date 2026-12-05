@@ -21,5 +21,15 @@ split:
   val_size: 0.15
   random_state: 42
 
+# Costs used to choose each model's blocking threshold: the probability that minimises
+# the expected cost on the validation set. Both are assumptions; replace them with
+# your own figures.
+decision:
+  # A missed fraud loses the transaction amount. 122 is the mean fraud Amount in the
+  # Kaggle dataset (the median is only 9, so a few large frauds dominate).
+  cost_false_negative: 122
+  # Blocking a legitimate transaction: support contact, friction, a lost sale.
+  cost_false_positive: 5
+
 promotion:
   threshold: 0.02  # Promote if PR-AUC improves by at least 2%

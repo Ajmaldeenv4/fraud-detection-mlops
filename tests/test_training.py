@@ -119,3 +119,141 @@ class TestTraining:
 
         logged = MlflowClient().get_run(metrics["run_id"]).data.metrics
         assert logged["test_pr_auc"] == pytest.approx(test_metrics["test_pr_auc"])
+
+
+class FixedProbabilityModel:
+    """Stands in for a trained model with known fraud probabilities."""
+
+    def __init__(self, probabilities):
+        self.probabilities = np.asarray(probabilities, dtype=float)
+
+    def predict_proba(self, X) -> np.ndarray:
+        return np.column_stack([1 - self.probabilities, self.probabilities])
+
+
+class TestChooseThreshold:
+    def test_finds_cheapest_split(self):
+        from src.training.evaluate import choose_threshold
+
+        # Blocking down to 0.3 catches every fraud for one false block: cost 1.
+        # Every other split costs at least 2.
+        y_prob = np.array([0.9, 0.8, 0.7, 0.3, 0.2, 0.1])
+        y_true = np.array([1, 1, 0, 1, 0, 0])
+
+        result = choose_threshold(y_true, y_prob, cost_false_negative=10, cost_false_positive=1)
+
+        assert result["threshold"] == pytest.approx(0.25)
+        assert result["expected_cost"] == pytest.approx(1 / 6)
+        assert result["precision"] == pytest.approx(0.75)
+        assert result["recall"] == pytest.approx(1.0)
+
+    def test_expensive_false_blocks_raise_the_threshold(self):
+        from src.training.evaluate import choose_threshold
+
+        y_prob = np.array([0.9, 0.8, 0.7, 0.3, 0.2, 0.1])
+        y_true = np.array([1, 1, 0, 1, 0, 0])
+
+        result = choose_threshold(y_true, y_prob, cost_false_negative=1, cost_false_positive=100)
+
+        assert result["threshold"] == pytest.approx(0.75)
+        assert result["precision"] == pytest.approx(1.0)
+
+    def test_can_choose_to_block_nothing(self):
+        from src.training.evaluate import choose_threshold
+
+        y_prob = np.array([0.9, 0.5, 0.1])
+        y_true = np.array([0, 0, 1])
+
+        result = choose_threshold(y_true, y_prob, cost_false_negative=1, cost_false_positive=10)
+
+        assert result["threshold"] > 0.9
+        assert result["recall"] == 0.0
+
+    def test_tied_probabilities_are_blocked_together(self):
+        from src.training.evaluate import choose_threshold
+
+        y_prob = np.array([0.6, 0.6, 0.6, 0.1])
+        y_true = np.array([1, 0, 0, 0])
+
+        # Blocking the tie costs 2 false blocks; catching only the fraud is impossible.
+        result = choose_threshold(y_true, y_prob, cost_false_negative=5, cost_false_positive=1)
+
+        assert 0.1 < result["threshold"] <= 0.6
+        assert result["expected_cost"] == pytest.approx(2 / 4)
+
+    def test_recovers_bayes_optimal_threshold_for_calibrated_probabilities(self):
+        """With calibrated probabilities the best threshold is c_fp / (c_fp + c_fn)."""
+        from src.training.evaluate import choose_threshold
+
+        rng = np.random.default_rng(0)
+        y_prob = rng.random(200_000)
+        y_true = (rng.random(200_000) < y_prob).astype(int)
+
+        result = choose_threshold(y_true, y_prob, cost_false_negative=9, cost_false_positive=1)
+
+        assert result["threshold"] == pytest.approx(0.1, abs=0.02)
+
+    def test_no_threshold_is_cheaper(self):
+        from src.training.evaluate import choose_threshold, decision_cost
+
+        rng = np.random.default_rng(3)
+        y_true = (rng.random(2000) < 0.05).astype(int)
+        y_prob = np.clip(rng.normal(0.2 + 0.4 * y_true, 0.15), 0, 1)
+        costs = {"cost_false_negative": 122, "cost_false_positive": 5}
+
+        result = choose_threshold(y_true, y_prob, **costs)
+
+        chosen = decision_cost(y_true, (y_prob >= result["threshold"]).astype(int), **costs)
+        assert chosen == pytest.approx(result["expected_cost"])
+        for t in np.linspace(0, 1, 201):
+            assert decision_cost(y_true, (y_prob >= t).astype(int), **costs) >= chosen - 1e-12
+
+
+class TestDecisionThresholdLogging:
+    def test_training_logs_threshold_chosen_on_validation(self, sample_split, mlflow_store):
+        from src.training.evaluate import choose_threshold
+        from src.training.train import load_decision_costs, train_logistic_regression
+
+        X_train, y_train, X_val, y_val, _, _ = sample_split
+        model, metrics = train_logistic_regression(X_train, y_train, X_val, y_val)
+
+        run = MlflowClient().get_run(metrics["run_id"])
+        expected = choose_threshold(
+            y_val, model.predict_proba(X_val)[:, 1], **load_decision_costs()
+        )
+        logged = run.data.metrics
+        assert logged["decision_threshold"] == pytest.approx(expected["threshold"])
+        assert logged["val_expected_cost"] == pytest.approx(expected["expected_cost"])
+        assert logged["val_precision"] == pytest.approx(expected["precision"])
+        assert logged["val_recall"] == pytest.approx(expected["recall"])
+        assert logged["val_expected_cost"] <= logged["val_expected_cost_at_0_5"]
+        assert float(run.data.params["cost_false_negative"]) == 122
+
+    def test_test_metrics_use_the_runs_threshold(self, mlflow_store):
+        from src.training.train import evaluate_on_test
+
+        model = FixedProbabilityModel([0.1, 0.3, 0.6, 0.05])
+        y_test = pd.Series([0, 1, 1, 0])
+        with mlflow.start_run() as run:
+            mlflow.log_metric("decision_threshold", 0.2)
+
+        metrics = evaluate_on_test(model, pd.DataFrame({"x": range(4)}), y_test, run.info.run_id)
+
+        # At 0.5 only one of the two frauds would be caught.
+        assert metrics["test_recall"] == pytest.approx(1.0)
+        assert metrics["test_precision"] == pytest.approx(1.0)
+        assert metrics["test_expected_cost"] == pytest.approx(0.0)
+
+    def test_test_evaluation_refuses_run_without_threshold(self, mlflow_store):
+        from src.training.train import evaluate_on_test
+
+        with mlflow.start_run() as run:
+            pass
+
+        with pytest.raises(ValueError, match="decision_threshold"):
+            evaluate_on_test(
+                FixedProbabilityModel([0.5]),
+                pd.DataFrame({"x": [0]}),
+                pd.Series([1]),
+                run.info.run_id,
+            )

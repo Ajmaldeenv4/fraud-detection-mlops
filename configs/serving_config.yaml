@@ -1,7 +1,10 @@
 model_name: "fraud-detector"
 model_alias: "champion"  # Registry alias of the version to serve; see src/registry/promote.py
 
-decision_threshold: 0.5  # Probability above which we block the transaction
+# Block when the fraud probability is at least this. Used only when the Production
+# model's run has no decision_threshold metric; training chooses one from the costs
+# in model_config.yaml, and the API serves that instead.
+decision_threshold: 0.5
 max_latency_ms: 100
 
 api:
