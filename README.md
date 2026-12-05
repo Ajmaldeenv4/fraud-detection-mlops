@@ -31,7 +31,7 @@ curl -o data/raw/creditcard.csv https://storage.googleapis.com/download.tensorfl
 
 The file should be about 151 MB, with 284,807 transactions of which 492 are fraud.
 
-**3. Train.** This validates the data, trains both models, scores the winner on the test set, and promotes it if it beats the current Production model.
+**3. Train.** This validates the data, trains both models, scores the winner on the test set, and makes it the `champion` if it beats the current one.
 
 ```bash
 uv run python -m src.pipelines.training_pipeline
@@ -64,14 +64,20 @@ The commands above also have `make` shortcuts if you have make installed; see th
 | `POST /predict` | Score one transaction. Returns `fraud_probability`, a `block` or `allow` `decision`, and `latency_ms` |
 | `GET /health` | Liveness: always 200 while the process is up |
 | `GET /ready` | Readiness: 503 until a model is loaded |
-| `POST /reload` | Load the current Production model without restarting |
+| `POST /reload` | Load the current `champion` model without restarting |
 | `GET /metrics` | Prometheus metrics |
 
 The API doesn't notice a newly promoted model by itself, so call `/reload` after training.
 
 ## How the pipeline behaves
 
-**Promotion.** The best model on validation PR-AUC replaces Production only if it improves by at least 0.02 (`configs/model_config.yaml`). Otherwise it's moved to Staging, and the API never serves a model that isn't in Production.
+**Promotion.** Registry aliases mark each model's role. The best model on validation PR-AUC takes the `champion` alias only if it improves on the current champion by at least 0.02 (`configs/model_config.yaml`). Otherwise it gets the `challenger` alias, which always names the newest model that didn't clear that bar. The API serves only the champion (`model_alias` in `configs/serving_config.yaml`) and never falls back to another version.
+
+Registries created before aliases replaced the deprecated Production and Staging stages need a one-off migration. It gives the Production version the `champion` alias and the newest Staging version the `challenger` alias, leaves aliases that are already set alone, and is safe to run again:
+
+```bash
+uv run python -m scripts.migrate_stages_to_aliases
+```
 
 **Drift.** Each column is compared with the training data using Jensen-Shannon distance, which measures how big a difference is. Data counts as drifted when more than 15% of columns exceed 0.15 (`configs/monitoring_config.yaml`). `Time` is left out because it's a running clock, so live values always differ from training. Only the latest 5,000 predictions are compared (`window_size`), so a recent change isn't averaged away by older traffic, and drift stops being reported once shifted traffic has aged out.
 
@@ -138,7 +144,7 @@ Pushes to `main` build and publish `ghcr.io/ajmaldeenv4/fraud-detection-api`. To
 kubectl apply -f k8s/
 ```
 
-The API pods stay unready until the new MLflow server has a Production model. To train into it, forward its port and point training at it:
+The API pods stay unready until the new MLflow server has a `champion` model. To train into it, forward its port and point training at it:
 
 ```bash
 kubectl port-forward service/mlflow-service 5000:5000
@@ -149,6 +155,12 @@ MLFLOW_TRACKING_URI=http://localhost:5000 uv run python -m src.pipelines.trainin
 ```
 
 Then call `/reload` on each API pod, or restart the deployment.
+
+An MLflow server whose models were promoted with the old Production stage needs the alias migration first, with the same port forward:
+
+```bash
+MLFLOW_TRACKING_URI=http://localhost:5000 uv run python -m scripts.migrate_stages_to_aliases
+```
 
 ## Development
 

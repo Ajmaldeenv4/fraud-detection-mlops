@@ -100,9 +100,9 @@ def evaluate_test_task(model, run_id: str, X_test, y_test) -> dict:
 
 @task(name="promote-best")
 def promote_best_task(best_name: str, run_id: str) -> str:
-    """Attempt promotion of the selected model to Production."""
+    """Make the selected model the champion if it clears the promotion gate."""
     promoted = promote_if_better(run_id)
-    return f"{'Promoted' if promoted else 'Staged'}: {best_name}"
+    return f"{'Promoted' if promoted else 'Challenger'}: {best_name}"
 
 
 @flow(name="fraud-detection-training", log_prints=True)

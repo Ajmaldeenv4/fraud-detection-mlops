@@ -9,7 +9,7 @@ from prefect.testing.utilities import prefect_test_harness
 
 from src.data import ingest
 from src.pipelines import monitoring_pipeline, training_pipeline
-from src.registry.promote import get_production_model_version
+from src.registry.promote import get_champion_model_version
 from src.serving.predict import FraudPredictor
 
 
@@ -43,10 +43,10 @@ def test_training_flow_produces_a_servable_model(raw_csv, tmp_path, mlflow_store
 
     training_pipeline.training_flow()
 
-    production = get_production_model_version()
-    assert production is not None
-    assert production["metrics"]["val_pr_auc"] > 0.5
-    assert "test_pr_auc" in production["metrics"]
+    champion = get_champion_model_version()
+    assert champion is not None
+    assert champion["metrics"]["val_pr_auc"] > 0.5
+    assert "test_pr_auc" in champion["metrics"]
     assert reference.exists()
 
     predictor = FraudPredictor()
