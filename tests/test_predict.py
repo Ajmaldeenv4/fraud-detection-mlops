@@ -1,6 +1,7 @@
 """Tests for model loading and inference with a real MLflow registry."""
 
 import shutil
+import uuid
 
 import mlflow
 import mlflow.sklearn
@@ -60,6 +61,28 @@ class TestInference:
 
         assert result["decision"] == "block"
         assert result["fraud_probability"] == pytest.approx(0.25)
+
+    def test_each_prediction_gets_its_own_id(self):
+        predictor = FraudPredictor()
+        predictor.model = RecordingModel()
+
+        ids = [predictor.predict({"Time": 0.0, "Amount": 10.0})["prediction_id"] for _ in range(3)]
+
+        assert len(set(ids)) == 3
+        assert all(uuid.UUID(i).version == 4 for i in ids)
+
+    def test_log_records_prediction_id_and_model_version(self, feedback_paths):
+        predictor = FraudPredictor()
+        predictor.model = RecordingModel()
+        predictor.model_version = "Production (v3)"
+        features = {"Time": 0.0, "Amount": 10.0}
+
+        result = predictor.predict(features)
+        predictor.log_prediction(features, result)
+
+        log = pd.read_csv(feedback_paths[0])
+        assert log["prediction_id"].tolist() == [result["prediction_id"]]
+        assert log["model_version"].tolist() == ["Production (v3)"]
 
 
 class TestLoadModel:

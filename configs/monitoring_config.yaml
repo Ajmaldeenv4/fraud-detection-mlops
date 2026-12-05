@@ -24,3 +24,16 @@ retrain:
 
 schedule:
   interval_minutes: 60  # How often to check for drift
+
+# Live performance, from labels sent to POST /feedback (labels_log in serving_config.yaml).
+# Only predictions from the model being served count.
+performance:
+  # Score the latest labelled predictions, so older traffic doesn't hide a recent drop
+  window_size: 5000
+
+  # Retrain when recall falls below this. Production v1 had 0.84 recall on its test set.
+  min_recall: 0.7
+
+  # Judge recall only once the window holds this many fraud labels. With fewer, recall
+  # swings widely by chance: at 50, a model with 0.84 recall rarely measures below 0.7.
+  min_fraud_labels: 50

@@ -1,6 +1,7 @@
 """Prediction module — load model and run inference."""
 
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import yaml
 from mlflow.entities.model_registry import ModelVersion
 from mlflow.tracking import MlflowClient
 
+from src.data import feedback
 from src.features.engineer import engineer_features, load_feature_config
 from src.registry.promote import get_version_by_alias
 from src.tracking import artifact_root, configure_tracking, is_remote_store
@@ -96,7 +98,7 @@ class FraudPredictor:
             features: Dict of feature name -> value (raw transaction fields).
 
         Returns:
-            Dict with fraud_probability, decision, and latency_ms.
+            Dict with prediction_id, fraud_probability, decision, and latency_ms.
         """
         start = time.perf_counter()
 
@@ -118,20 +120,22 @@ class FraudPredictor:
         latency_ms = (time.perf_counter() - start) * 1000
 
         return {
+            "prediction_id": str(uuid.uuid4()),
             "fraud_probability": round(prob, 6),
             "decision": decision,
             "latency_ms": round(latency_ms, 2),
         }
 
     def log_prediction(self, features: dict, result: dict):
-        """Append prediction to local CSV for drift monitoring."""
-        log_path = PROJECT_ROOT / self.config["predictions_log"]
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        """Append the prediction to the log used for drift checks and label matching.
 
-        row = {**features, **result, "timestamp": pd.Timestamp.now().isoformat()}
-        df = pd.DataFrame([row])
-
-        if log_path.exists():
-            df.to_csv(log_path, mode="a", header=False, index=False)
-        else:
-            df.to_csv(log_path, index=False)
+        The model version is recorded so live accuracy is measured only on predictions
+        from the model being served.
+        """
+        row = {
+            **features,
+            **result,
+            "timestamp": pd.Timestamp.now().isoformat(),
+            "model_version": self.model_version,
+        }
+        feedback.append_prediction(row)
