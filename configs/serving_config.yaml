@@ -10,3 +10,4 @@ api:
   reload: false
 
 predictions_log: "data/predictions/recent.csv"
+labels_log: "data/predictions/labels.csv"  # Outcomes sent to POST /feedback
