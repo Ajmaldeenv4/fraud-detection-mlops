@@ -1,5 +1,5 @@
 model_name: "fraud-detector"
-model_stage: "Production"
+model_alias: "champion"  # Registry alias of the version to serve; see src/registry/promote.py
 
 decision_threshold: 0.5  # Probability above which we block the transaction
 max_latency_ms: 100

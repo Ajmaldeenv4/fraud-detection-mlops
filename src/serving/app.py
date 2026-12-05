@@ -77,7 +77,7 @@ async def predict(request: PredictionRequest):
 
 @app.post("/reload")
 async def reload_model():
-    """Hot-reload the Production model without restarting the server."""
+    """Hot-reload the champion model without restarting the server."""
     predictor = app.state.predictor
     try:
         predictor.load_model()
