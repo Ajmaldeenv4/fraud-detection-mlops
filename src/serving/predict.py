@@ -63,13 +63,19 @@ class FraudPredictor:
         self.model = None
         self.model_version = None
         self.config = load_serving_config()
+        # Replaced by the loaded model's own threshold when its run recorded one.
         self.threshold = self.config["decision_threshold"]
+        self.threshold_source = "config"
         # The rolling window covers the current row plus the previous window-1 amounts.
         window = load_feature_config()["rolling_windows"]["amount_window"]
         self.amount_history = deque(maxlen=window - 1)
 
     def load_model(self):
-        """Load the Production model from MLflow Model Registry."""
+        """Load the Production model and the blocking threshold chosen for it.
+
+        The threshold comes from the decision_threshold metric of the model's training
+        run, falling back to decision_threshold in serving_config.yaml.
+        """
         configure_tracking()
         model_name = self.config["model_name"]
         model_stage = self.config["model_stage"]
@@ -85,10 +91,21 @@ class FraudPredictor:
                 raise RuntimeError(f"No {model_stage} version in the registry")
             target = max(candidates, key=lambda v: int(v.version))
 
-            self.model = _load_native_model(_resolve_model_uri(target))
-            self.model_version = f"{target.current_stage} (v{target.version})"
+            model = _load_native_model(_resolve_model_uri(target))
+            threshold = client.get_run(target.run_id).data.metrics.get("decision_threshold")
         except Exception as e:
             raise RuntimeError(f"Failed to load model '{model_name}': {e}") from e
+
+        # Swap everything at once so a failed load leaves the previous model serving.
+        self.model = model
+        self.model_version = f"{target.current_stage} (v{target.version})"
+        if threshold is None:
+            # Models trained before thresholds were chosen per model
+            self.threshold = self.config["decision_threshold"]
+            self.threshold_source = "config"
+        else:
+            self.threshold = threshold
+            self.threshold_source = "model"
 
     def predict(self, features: dict) -> dict:
         """Run inference on a single transaction.
