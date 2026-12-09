@@ -69,6 +69,27 @@ class TestCheckDrift:
         assert result["is_drifted"] is True
         assert result["n_drifted_columns"] >= 8
 
+    def test_recent_shift_is_not_hidden_by_old_traffic(self, drift_files):
+        """The log keeps every prediction, so only the latest window may be compared."""
+        old = make_transactions(15_000, seed=1)
+        recent = make_transactions(5_000, seed=2)
+        for i in range(1, 11):
+            recent[f"V{i}"] += 0.5
+
+        result = drift.check_drift(**drift_files(pd.concat([old, recent])))
+
+        assert result["is_drifted"] is True
+
+    def test_old_shift_ages_out_of_the_window(self, drift_files):
+        old = make_transactions(15_000, seed=1)
+        for i in range(1, 11):
+            old[f"V{i}"] += 0.5
+        recent = make_transactions(5_000, seed=2)
+
+        result = drift.check_drift(**drift_files(pd.concat([old, recent])))
+
+        assert result["is_drifted"] is False
+
     def test_time_is_not_a_drift_signal(self, drift_files):
         """Time is a stream clock, so production values always differ from training."""
         current = make_transactions(1000, seed=1)
@@ -105,9 +126,31 @@ class TestRetrainTrigger:
     def isolated_log(self, tmp_path, monkeypatch):
         monkeypatch.setattr(retrain_trigger, "RETRAIN_LOG", tmp_path / "retrain_log.json")
 
+    @pytest.fixture(autouse=True)
+    def healthy_model(self, monkeypatch):
+        monkeypatch.setattr(retrain_trigger, "check_performance", self.healthy)
+
     @staticmethod
     def drifted():
         return {"is_drifted": True, "drift_share": 0.5, "n_drifted_columns": 15, "n_columns": 29}
+
+    @staticmethod
+    def not_drifted():
+        return {"is_drifted": False, "drift_share": 0.0, "n_drifted_columns": 0, "n_columns": 29}
+
+    @staticmethod
+    def healthy():
+        return {"is_degraded": False, "recall": 0.85, "n_labels": 900, "n_fraud": 60}
+
+    @staticmethod
+    def degraded():
+        return {
+            "is_degraded": True,
+            "recall": 0.4,
+            "min_recall": 0.7,
+            "n_labels": 900,
+            "n_fraud": 60,
+        }
 
     def test_drift_triggers_retrain(self, monkeypatch):
         monkeypatch.setattr(retrain_trigger, "check_drift", self.drifted)
@@ -141,4 +184,50 @@ class TestRetrainTrigger:
             retrain_trigger, "check_drift", lambda: {"is_drifted": False, "error": "no data"}
         )
 
-        assert retrain_trigger.should_retrain() == (False, "Drift check skipped: no data")
+        should, reason = retrain_trigger.should_retrain()
+
+        assert should is False
+        assert "Drift check skipped: no data" in reason
+
+    def test_degradation_triggers_retrain_without_drift(self, monkeypatch):
+        monkeypatch.setattr(retrain_trigger, "check_drift", self.not_drifted)
+        monkeypatch.setattr(retrain_trigger, "check_performance", self.degraded)
+
+        should, reason = retrain_trigger.should_retrain()
+
+        assert should is True
+        assert "recall 0.40 < 0.70" in reason
+        assert "60 fraud labels" in reason
+
+    def test_degradation_triggers_retrain_when_drift_check_cannot_run(self, monkeypatch):
+        monkeypatch.setattr(
+            retrain_trigger, "check_drift", lambda: {"is_drifted": False, "error": "no data"}
+        )
+        monkeypatch.setattr(retrain_trigger, "check_performance", self.degraded)
+
+        assert retrain_trigger.should_retrain()[0] is True
+
+    def test_drift_and_degradation_are_both_reported(self, monkeypatch):
+        monkeypatch.setattr(retrain_trigger, "check_drift", self.drifted)
+        monkeypatch.setattr(retrain_trigger, "check_performance", self.degraded)
+
+        should, reason = retrain_trigger.should_retrain()
+
+        assert should is True
+        assert "15/29" in reason
+        assert "recall 0.40" in reason
+
+    def test_healthy_and_stable_does_not_retrain(self, monkeypatch):
+        monkeypatch.setattr(retrain_trigger, "check_drift", self.not_drifted)
+
+        assert retrain_trigger.should_retrain()[0] is False
+
+    def test_cooldown_blocks_retrain_on_degradation(self, monkeypatch):
+        monkeypatch.setattr(retrain_trigger, "check_drift", self.not_drifted)
+        monkeypatch.setattr(retrain_trigger, "check_performance", self.degraded)
+        retrain_trigger.log_retrain("previous")
+
+        should, reason = retrain_trigger.should_retrain()
+
+        assert should is False
+        assert "Cooldown" in reason

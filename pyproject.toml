@@ -13,7 +13,7 @@ dependencies = [
     "numpy>=1.26",
     "scikit-learn>=1.5",
     "xgboost>=2.0",
-    # Registry stages are deprecated and will be removed in a future major version
+    # The registry uses aliases, not the deprecated stages, but test a new major version first
     "mlflow>=3.0,<4",
     "prefect>=3.9,<4",
     "pandera>=0.24",

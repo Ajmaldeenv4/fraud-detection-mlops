@@ -1,6 +1,8 @@
 """Pydantic schemas for the prediction API."""
 
-from pydantic import BaseModel, Field
+from uuid import UUID
+
+from pydantic import BaseModel, Field, StrictBool
 
 
 class PredictionRequest(BaseModel):
@@ -52,9 +54,24 @@ class PredictionRequest(BaseModel):
 class PredictionResponse(BaseModel):
     """Response schema for /predict endpoint."""
 
+    prediction_id: str = Field(..., description="ID to send with the outcome to /feedback")
     fraud_probability: float = Field(..., ge=0, le=1, description="Predicted probability of fraud")
     decision: str = Field(..., description="'block' or 'allow'")
     latency_ms: float = Field(..., description="Inference latency in milliseconds")
+
+
+class FeedbackRequest(BaseModel):
+    """Request schema for /feedback: the confirmed outcome of a served prediction."""
+
+    prediction_id: UUID = Field(..., description="prediction_id returned by /predict")
+    is_fraud: StrictBool = Field(..., description="Whether the transaction was fraud")
+
+
+class FeedbackResponse(BaseModel):
+    """Response schema for /feedback."""
+
+    prediction_id: str
+    is_fraud: bool
 
 
 class HealthResponse(BaseModel):
@@ -62,6 +79,12 @@ class HealthResponse(BaseModel):
 
     status: str = "healthy"
     model_version: str | None = None
+    decision_threshold: float | None = Field(
+        None, description="Fraud probability at or above which transactions are blocked"
+    )
+    threshold_source: str | None = Field(
+        None, description="'model' if chosen for the loaded model, 'config' for the fallback"
+    )
 
     # Allow the model_version field name, which Pydantic reserves by default
     model_config = {"protected_namespaces": ()}

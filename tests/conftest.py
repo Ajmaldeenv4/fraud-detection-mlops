@@ -1,10 +1,55 @@
 """Shared test fixtures."""
 
+import itertools
 import shutil
+import uuid
 
 import numpy as np
 import pandas as pd
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def feedback_paths(tmp_path, monkeypatch):
+    """Keep every test away from the real prediction log and labels."""
+    from src.data import feedback
+
+    root = tmp_path / "feedback"
+    paths = (root / "recent.csv", root / "labels.csv")
+    monkeypatch.setattr(feedback, "default_paths", lambda: paths)
+    return paths
+
+
+@pytest.fixture
+def log_predictions():
+    """Write served predictions, and optionally their labels, the way the API does."""
+    from src.data import feedback
+
+    counter = itertools.count()
+
+    def log(probabilities, labels=None, model_version="Production (v1)", threshold=0.5):
+        ids = []
+        for i, probability in enumerate(probabilities):
+            n = next(counter)
+            prediction_id = str(uuid.uuid4())
+            row = {
+                "Time": float(n),
+                **{f"V{j}": 0.1 * j for j in range(1, 29)},
+                "Amount": 10.0 + n,
+                "prediction_id": prediction_id,
+                "fraud_probability": probability,
+                "decision": "block" if probability >= threshold else "allow",
+                "latency_ms": 1.0,
+                "timestamp": (pd.Timestamp("2026-01-01") + pd.Timedelta(seconds=n)).isoformat(),
+                "model_version": model_version,
+            }
+            feedback.append_prediction(row)
+            if labels is not None and labels[i] is not None:
+                feedback.append_label(prediction_id, bool(labels[i]))
+            ids.append(prediction_id)
+        return ids
+
+    return log
 
 
 @pytest.fixture

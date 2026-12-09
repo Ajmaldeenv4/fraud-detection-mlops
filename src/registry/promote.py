@@ -1,14 +1,27 @@
-"""Model registry and promotion — MLflow Model Registry management."""
+"""Model registry and promotion — MLflow Model Registry management.
+
+Registry aliases mark which version does what:
+
+    champion    the version the API serves
+    challenger  the newest version that trained successfully but didn't clear the
+                promotion gate; it is kept for comparison and never served
+"""
 
 from pathlib import Path
 
 import mlflow
 import yaml
+from mlflow.entities.model_registry import ModelVersion
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.tracking import MlflowClient
 
 from src.tracking import configure_tracking
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+CHAMPION_ALIAS = "champion"
+CHALLENGER_ALIAS = "challenger"
 
 
 def load_config() -> dict:
@@ -31,29 +44,46 @@ def register_model(run_id: str, model_name: str | None = None) -> str:
     return result.version
 
 
-def get_production_model_version(model_name: str | None = None) -> dict | None:
-    """Get the current Production model version info.
+def get_version_by_alias(client: MlflowClient, model_name: str, alias: str) -> ModelVersion | None:
+    """Return the version an alias names, or None if the model or the alias doesn't exist.
 
-    Returns dict with 'version', 'run_id', and metrics, or None if no Production model.
+    Any other registry error propagates. The alias map is read from the registered model
+    because a missing alias is reported with the same error code as invalid input.
+    """
+    try:
+        model = client.get_registered_model(model_name)
+    except MlflowException as e:
+        if e.error_code == ErrorCode.Name(RESOURCE_DOES_NOT_EXIST):
+            return None
+        raise
+
+    if alias not in model.aliases:
+        return None
+    return client.get_model_version(model_name, str(model.aliases[alias]))
+
+
+def get_champion_model_version(model_name: str | None = None) -> dict | None:
+    """Get the version the champion alias points to.
+
+    Returns dict with 'version', 'run_id', and metrics, or None if there is no champion.
     """
     configure_tracking()
     config = load_config()
     model_name = model_name or config["model_name"]
     client = MlflowClient()
 
-    # Registry errors must propagate: returning None here would mean "no Production
-    # model yet", and the candidate would be promoted without being compared.
-    versions = client.search_model_versions(f"name='{model_name}'")
-    for v in versions:
-        if v.current_stage == "Production":
-            run = client.get_run(v.run_id)
-            return {
-                "version": v.version,
-                "run_id": v.run_id,
-                "metrics": run.data.metrics,
-            }
+    # Registry errors must propagate: returning None here would mean "no champion yet",
+    # and the candidate would be promoted without being compared.
+    champion = get_version_by_alias(client, model_name, CHAMPION_ALIAS)
+    if champion is None:
+        return None
 
-    return None
+    run = client.get_run(champion.run_id)
+    return {
+        "version": int(champion.version),
+        "run_id": champion.run_id,
+        "metrics": run.data.metrics,
+    }
 
 
 def promote_if_better(
@@ -61,10 +91,11 @@ def promote_if_better(
     model_name: str | None = None,
     threshold: float | None = None,
 ) -> bool:
-    """Promote a candidate model to Production if it beats the current one.
+    """Make a candidate model the champion if it beats the current one.
 
-    The candidate must exceed the current Production model's PR-AUC by
-    at least `threshold` (default 2%).
+    The candidate must exceed the champion's validation PR-AUC by at least
+    `threshold` (default from configs/model_config.yaml). Otherwise it becomes the
+    challenger.
 
     Args:
         candidate_run_id: MLflow run ID of the candidate model.
@@ -90,58 +121,37 @@ def promote_if_better(
     # Register the candidate
     version = register_model(candidate_run_id, model_name)
 
-    # Check current Production model
-    current_prod = get_production_model_version(model_name)
+    current = get_champion_model_version(model_name)
 
-    if current_prod is None:
-        # No Production model yet — promote directly
-        client.transition_model_version_stage(
-            name=model_name,
-            version=version,
-            stage="Production",
-        )
-        print(f"No existing Production model. Promoted v{version} (PR-AUC: {candidate_pr_auc:.4f})")
+    if current is None:
+        client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
+        print(f"No existing champion. Promoted v{version} (PR-AUC: {candidate_pr_auc:.4f})")
         return True
 
-    current_pr_auc = current_prod["metrics"].get("val_pr_auc", 0)
+    current_pr_auc = current["metrics"].get("val_pr_auc", 0)
     improvement = candidate_pr_auc - current_pr_auc
 
     if improvement >= threshold:
-        # Archive old Production model
-        client.transition_model_version_stage(
-            name=model_name,
-            version=current_prod["version"],
-            stage="Archived",
-        )
-        # Promote new model
-        client.transition_model_version_stage(
-            name=model_name,
-            version=version,
-            stage="Production",
-        )
+        # An alias names one version, so this also takes it off the previous champion.
+        client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
         print(
             f"Promoted v{version} (PR-AUC: {candidate_pr_auc:.4f}, "
-            f"improvement: {improvement:+.4f} over v{current_prod['version']})"
+            f"improvement: {improvement:+.4f} over v{current['version']})"
         )
         return True
-    else:
-        # Stage but don't promote
-        client.transition_model_version_stage(
-            name=model_name,
-            version=version,
-            stage="Staging",
-        )
-        print(
-            f"v{version} staged but NOT promoted (PR-AUC: {candidate_pr_auc:.4f}, "
-            f"improvement: {improvement:+.4f} < threshold {threshold})"
-        )
-        return False
+
+    client.set_registered_model_alias(model_name, CHALLENGER_ALIAS, version)
+    print(
+        f"v{version} is the challenger but NOT promoted (PR-AUC: {candidate_pr_auc:.4f}, "
+        f"improvement: {improvement:+.4f} < threshold {threshold})"
+    )
+    return False
 
 
 if __name__ == "__main__":
-    prod = get_production_model_version()
-    if prod:
-        pr_auc = prod["metrics"].get("val_pr_auc", "N/A")
-        print(f"Current Production: v{prod['version']}, PR-AUC: {pr_auc}")
+    champion = get_champion_model_version()
+    if champion:
+        pr_auc = champion["metrics"].get("val_pr_auc", "N/A")
+        print(f"Current champion: v{champion['version']}, PR-AUC: {pr_auc}")
     else:
-        print("No Production model registered yet.")
+        print("No champion registered yet.")
